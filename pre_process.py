@@ -13,6 +13,51 @@ warnings.filterwarnings("ignore")
 import argparse
 import os
 import ants
+import subprocess
+
+from pathlib import Path
+import pandas as pd
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+DATA_DIR = PROJECT_DIR / "Data"
+OUTPUT_DIR = DATA_DIR / "Processed"
+PATH_LOG = OUTPUT_DIR / "path_log.csv"
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+def get_output_dir(input_path):
+
+    input_path = Path(input_path).resolve()
+
+    relative_path = input_path.relative_to(DATA_DIR)
+
+    output_dir = OUTPUT_DIR / relative_path.parent
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    return Path(output_dir)
+
+def update_csv(original_path, output_path, processing_step):
+
+    new_entry = pd.DataFrame([{
+        "original_path": str(original_path),
+        "output_path": str(output_path),
+        "processing_step": processing_step
+    }])
+
+    if PATH_LOG.exists():
+        new_entry.to_csv(
+            PATH_LOG,
+            mode="a",
+            header=False,
+            index=False
+        )
+    else:
+        new_entry.to_csv(
+            PATH_LOG,
+            index=False
+        )
 
 def get_dims(shape, max_channels=10):
     """Get the number of dimensions and channels from the shape of an array.
@@ -145,112 +190,104 @@ def reorder_voxels(vox_array, affine, voxel_order):
 
     return (vox_array, affine, aff_trans, ornt_trans)
 
-def preprocess(input_path, use_gpu=False, save_path=None, skull_strip=False, register=False, project_name=None, return_raw=False):   
-    try:
-        if skull_strip:
-            if not os.path.exists('./{}/temp_data'.format(project_name)):
-                os.makedirs('./{}/temp_data'.format(project_name))
-            reoriented_path = './{}/temp_data/reorient.nii.gz'.format(project_name)
-            stripped_path = './{}/temp_data/stripped.nii.gz'.format(project_name)
-
-            orig_nii = nib.load(input_path)
-            orig_arr, orig_affine = np.asarray(orig_nii.dataobj), orig_nii.affine
-            reoriented_arr, reoriented_affine, *_ = reorder_voxels(orig_arr, orig_affine, 'RAS')
-            new_image = nib.Nifti1Image(reoriented_arr, reoriented_affine)
-            nib.save(new_image, reoriented_path)
+def preprocess(input_path, use_gpu=False, save_path="final_padded.nii", skull_strip=False, register=False, project_name=None, return_raw=False, save_dir = '/Users/aditi/workspace/mri_proj2026/Data/Processed', redo = False):   
+    if skull_strip:
+        #change so that no stripping is done if the stripped image path is already created. Unless redo
+        output_dir = get_output_dir(input_path)
+        stripped_path = output_dir / "stripped.nii.gz"
+        if not stripped_path.exists() or redo:
+            hd_bet_args = ['hd-bet', '-i', input_path, '-o', str(stripped_path), "--disable_tta", "--verbose", "--save_bet_mask"]
             if use_gpu:
-                cmd = 'hd-bet -i {} -o {} -mode fast'.format(reoriented_path, stripped_path)
+                hd_bet_args.extend(['-device', 'cuda'])
             else:
-                cmd = 'hd-bet -i {} -o {} -mode fast -device cpu'.format(reoriented_path, stripped_path)       
-            os.system(cmd)
-            if not os.path.exists(stripped_path):
-                print('skull-stripping failed - skipping this image: {}'.format(input_path))
-                return None
-            if not register:
-                input_path = stripped_path
-            else:
-                registered_path = './{}/temp_data/registered.nii.gz'.format(project_name)
-                fixed = ants.image_read('./Data/MNI152_T1_1mm_brain.nii')
-                fixed_nii = nib.load('./Data/MNI152_T1_1mm_brain.nii')
-                fixed_arr, fixed_affine = np.asarray(fixed_nii.dataobj), fixed_nii.affine
-                moving = ants.n4_bias_field_correction(ants.image_read(stripped_path))
-                mytx = ants.registration(fixed=fixed, moving=moving, type_of_transform='AffineFast')
-                im = mytx['warpedmovout'].numpy()
-                new_image = nib.Nifti1Image(im, fixed_affine)
-                nib.save(new_image, registered_path)
-                input_path = registered_path
+                hd_bet_args.extend(['-device', 'cpu'])
+            
+            print(' '.join(hd_bet_args))
+            subprocess.run(hd_bet_args, check = True)
+    if not register:
+        crop_input_path = stripped_path
+    else:
+        registered_path = output_dir / "registered.nii"
+        os.makedirs(os.path.dirname(registered_path), exist_ok=True)
+        fixed = ants.image_read('./Data/MNI152_T1_1mm_brain.nii')
+        fixed_nii = nib.load('./Data/MNI152_T1_1mm_brain.nii')
+        fixed_arr, fixed_affine = np.asarray(fixed_nii.dataobj), fixed_nii.affine
+        moving = ants.n4_bias_field_correction(ants.image_read(str(stripped_path)))
+        mytx = ants.registration(fixed=fixed, moving=moving, type_of_transform='AffineFast')
+        im = mytx['warpedmovout'].numpy()
+        new_image = nib.Nifti1Image(im, fixed_affine)
+        nib.save(new_image, registered_path)
+        crop_input_path = registered_path
+    ## this is for cropping and padding
+    orig_nii = nib.load(crop_input_path)
+    orig_arr, orig_affine = np.asarray(orig_nii.dataobj), orig_nii.affine
+    reoriented_arr, reoriented_affine, *_ = reorder_voxels(orig_arr, orig_affine, 'RAS')
+    reoriented_arr = AddChannel()(reoriented_arr)
+    resampled_arr =  Spacing(pixdim=(1.4, 1.4, 1.4), mode='bilinear')(reoriented_arr, reoriented_affine)[0]
 
-        orig_nii = nib.load(input_path)
-        orig_arr, orig_affine = np.asarray(orig_nii.dataobj), orig_nii.affine
-        reoriented_arr, reoriented_affine, *_ = reorder_voxels(orig_arr, orig_affine, 'RAS')
-        reoriented_arr = AddChannel()(reoriented_arr)
-        resampled_arr =  Spacing(pixdim=(1.4, 1.4, 1.4), mode='bilinear')(reoriented_arr, reoriented_affine)[0]
-
-        pad_size = 130
-        min_dim = 85
-        crop_pad = ResizeWithPadOrCrop(spatial_size=(pad_size,pad_size, pad_size))    
-        mask = resampled_arr.squeeze()>resampled_arr.squeeze().std()
-        if not (resampled_arr.shape[-1] > min_dim and resampled_arr.shape[-2] > min_dim and resampled_arr.shape[-3] > min_dim):
-            return None
-        c = 1e9
-        c1 = 1e9
-        num_sag_slices = resampled_arr.shape[1]
-        for frac in [0.4, 0.45, 0.5, 0.55, 0.6]:
-            sl = int(frac*num_sag_slices)          
-            z = np.argmax(mask[sl,:,:], axis=1)
-            z = np.where(z==0, np.inf, z).min().astype(int)
-
-            z1 = np.argmax(np.fliplr(mask[sl,:,:]), axis=1)
-            z1 = np.where(z1==0, np.inf, z1).min().astype(int)
-
-            if z < c:
-                c = z
-            if z1 < c1:
-                c1 = z1
-        if c < 0 or c1 < 0:
-            print('Cropping failed - skipping this image: {}'.format(input_path))
-            return None
-        temp_arr = resampled_arr[:,:,:,np.maximum(resampled_arr.shape[-1]-c1-pad_size,c):-c1]
-        mask = temp_arr.squeeze()>temp_arr.squeeze().std()
-
-        a, b, a1, b1 = 1e9, 1e9, 1e9, 1e9
-        num_slices = temp_arr.shape[-1]
-        for frac in [0.35, 0.4, 0.45, 0.5, 0.55, 0.6]:
-            sl = int(frac*num_slices)
-
-            y = np.argmax(mask[:,:,sl], axis=1)
-            y = np.where(y==0, np.inf, y).min().astype(int)
-            y1 = np.argmax(np.fliplr(mask[:,:,sl]), axis=1)
-            y1 = np.where(y1==0, np.inf, y1).min().astype(int)
-
-            x = np.argmax(mask[:,:,sl], axis=0)
-            x = np.where(x==0, np.inf, x).min().astype(int)
-            x1 = np.argmax(np.flipud(mask[:,:,sl]), axis=0)
-            x1 = np.where(x1==0, np.inf, x1).min().astype(int)
-
-            if x < a:
-                a = x
-            if y < b:
-                b = y
-            if x1 < a1:
-                a1 = x1
-            if y1 < b1:
-                b1 = y1
-        if a < 0 or a1 < 0 or b < 0 or b1 < 0:
-            print('Cropping failed- skipping this image ({})'.format(input_path))
-            return None
-        processed_arr =crop_pad(temp_arr[:,a:-a1, b:-b1,:])
-        if save_path:
-            new_image = nib.Nifti1Image(processed_arr, np.eye(4))
-            nib.save(new_image, save_path)
-
-
-        if return_raw:
-            return orig_arr, processed_arr
-        else:  
-            return processed_arr
-    
-    except Exception as e:
-        print('***SKIPPING IMAGE {} AS PREPROCESSING FAILED***, see error below: \n\n'.format(input_path))
-        print(e)
+    pad_size = 130
+    min_dim = 85
+    crop_pad = ResizeWithPadOrCrop(spatial_size=(pad_size,pad_size, pad_size))    
+    mask = resampled_arr.squeeze()>resampled_arr.squeeze().std()
+    if not (resampled_arr.shape[-1] > min_dim and resampled_arr.shape[-2] > min_dim and resampled_arr.shape[-3] > min_dim):
         return None
+    c = 1e9
+    c1 = 1e9
+    num_sag_slices = resampled_arr.shape[1]
+    for frac in [0.4, 0.45, 0.5, 0.55, 0.6]:
+        sl = int(frac*num_sag_slices)          
+        z = np.argmax(mask[sl,:,:], axis=1)
+        z = np.where(z==0, np.inf, z).min().astype(int)
+
+        z1 = np.argmax(np.fliplr(mask[sl,:,:]), axis=1)
+        z1 = np.where(z1==0, np.inf, z1).min().astype(int)
+
+        if z < c:
+            c = z
+        if z1 < c1:
+            c1 = z1
+    if c < 0 or c1 < 0:
+        print('Cropping failed - skipping this image: {}'.format(input_path))
+        return None
+    temp_arr = resampled_arr[:,:,:,np.maximum(resampled_arr.shape[-1]-c1-pad_size,c):-c1]
+    mask = temp_arr.squeeze()>temp_arr.squeeze().std()
+
+    a, b, a1, b1 = 1e9, 1e9, 1e9, 1e9
+    num_slices = temp_arr.shape[-1]
+    for frac in [0.35, 0.4, 0.45, 0.5, 0.55, 0.6]:
+        sl = int(frac*num_slices)
+
+        y = np.argmax(mask[:,:,sl], axis=1)
+        y = np.where(y==0, np.inf, y).min().astype(int)
+        y1 = np.argmax(np.fliplr(mask[:,:,sl]), axis=1)
+        y1 = np.where(y1==0, np.inf, y1).min().astype(int)
+
+        x = np.argmax(mask[:,:,sl], axis=0)
+        x = np.where(x==0, np.inf, x).min().astype(int)
+        x1 = np.argmax(np.flipud(mask[:,:,sl]), axis=0)
+        x1 = np.where(x1==0, np.inf, x1).min().astype(int)
+
+        if x < a:
+            a = x
+        if y < b:
+            b = y
+        if x1 < a1:
+            a1 = x1
+        if y1 < b1:
+            b1 = y1
+    if a < 0 or a1 < 0 or b < 0 or b1 < 0:
+        print('Cropping failed- skipping this image ({})'.format(input_path))
+        return None
+    cropped_output = "cropped.nii"
+    processed_arr =crop_pad(temp_arr[:,a:-a1, b:-b1,:])
+    if save_path:
+        new_image = nib.Nifti1Image(processed_arr[0, ...], np.eye(4))
+        final_output_path = output_dir/save_path
+        nib.save(new_image, final_output_path)
+        update_csv(input_path, final_output_path, "final_image_fed_into_model")
+
+    if return_raw:
+        return orig_arr, processed_arr
+    else:  
+        return processed_arr
+

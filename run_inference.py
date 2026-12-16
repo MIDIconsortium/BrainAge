@@ -43,10 +43,12 @@ if __name__ == "__main__":
     parser.add_argument('--sequence', type=str, default='t2')
     parser.add_argument('--csv_file', type=str, required=True)
     parser.add_argument('--project_name', type=str, required=True)
+    parser.add_argument('--save_dir', type =str, required=False)
+    parser.add_argument('--redo', type= bool, action='store_true', default=False)
     args = parser.parse_args()
     
-    if not os.path.exists('./{}'.format(args.project_name)):
-        os.mkdir('./{}'.format(args.project_name))
+    if not os.path.exists('./{}'.format(args.project_name)) or args.redo:
+        os.mkdir('./{}'.format(args.project_name), exist_ok = True)
     else:
         raise ValueError('project name {} aready used'.format(args.project_name))
     if args.gpu:
@@ -113,7 +115,7 @@ if __name__ == "__main__":
             ID = row['ID'] 
             if args.return_metrics:
                 age = row['Age']
-            processed_arr = pre_process.preprocess(input_path=file_name, use_gpu=args.gpu, skull_strip=args.skull_strip, register=args.sequence=='t1', project_name=args.project_name)
+            processed_arr = pre_process.preprocess(input_path=file_name, use_gpu=args.gpu, skull_strip=args.skull_strip, register=args.sequence=='t1', project_name=args.project_name, save_dir=args.save_dir, redo= args.redo)
             if not type(processed_arr)==np.ndarray:
                 continue
             tensor = torch.from_numpy(processed_arr).view(1,1,130,130,130)
